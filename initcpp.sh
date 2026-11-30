@@ -6,7 +6,7 @@ set -o pipefail
 # Function to display usage information.
 usage() {
     cat <<EOF
-Usage: $0 [-h] [-i] [-f] [-d] [-p <project_directory>] [-c <C_STANDARD>] [-x <CXX_STANDARD>] <project_name>
+Usage: $0 [options] <project_name> [+module[@ref] ...] [+@profile ...] [-module ...]
 
 Options:
   -h                    Display this help message.
@@ -17,6 +17,9 @@ Options:
                         Specify the project directory (defaults to <project_name>).
   -c <C_STANDARD>       Set the default C standard (default: 11).
   -x <CXX_STANDARD>     Set the default C++ standard (default: 20).
+  --cmake-min <VERSION> Set minimum required CMake version.
+  --catalog <PATH>      Path to catalog.ini (default: catalog.ini next to script).
+  --dry-run             Show resolved dependencies and CMake version without creating files.
 EOF
     exit 1
 }
@@ -129,44 +132,72 @@ if ! command -v ninja &>/dev/null; then
     GENERATOR="Unix Makefiles"
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PROJECT_DIR=""
+PROJECT_NAME=""
+DRY_RUN=0
+USER_CMAKE_MIN=""
+CATALOG_FILE="${INITCPP_CATALOG:-${SCRIPT_DIR}/catalog.ini}"
+RAW_TOKENS=()
 
-# Parse command-line options.
-while getopts ":hip:fdc:x:" opt; do
-    case "${opt}" in
-        h)
+# Parse command-line options and dependency tokens.
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
             usage
             ;;
-        i)
+        -i)
             install_deps
             exit 0
             ;;
-        p)
-            PROJECT_DIR=${OPTARG}
+        -p)
+            [[ $# -lt 2 ]] && { echo "Option -p requires an argument." >&2; usage; }
+            PROJECT_DIR="$2"; shift 2
             ;;
-        f)
-            IGNORE_SCRIPT_ERRORS=1
+        -f)
+            IGNORE_SCRIPT_ERRORS=1; shift
             ;;
-        d)
-            SCRIPT_DEBUG=1
+        -d)
+            SCRIPT_DEBUG=1; shift
             ;;
-        c)
-            DEFAULT_C_STD=${OPTARG}
+        -c)
+            [[ $# -lt 2 ]] && { echo "Option -c requires an argument." >&2; usage; }
+            DEFAULT_C_STD="$2"; shift 2
             ;;
-        x)
-            DEFAULT_CXX_STD=${OPTARG}
+        -x)
+            [[ $# -lt 2 ]] && { echo "Option -x requires an argument." >&2; usage; }
+            DEFAULT_CXX_STD="$2"; shift 2
             ;;
-        \?)
-            echo "Invalid option: -$OPTARG" >&2
-            usage
+        --cmake-min)
+            [[ $# -lt 2 ]] && { echo "Option --cmake-min requires an argument." >&2; usage; }
+            USER_CMAKE_MIN="$2"; shift 2
             ;;
-        :)
-            echo "Option -$OPTARG requires an argument." >&2
-            usage
+        --catalog)
+            [[ $# -lt 2 ]] && { echo "Option --catalog requires an argument." >&2; usage; }
+            CATALOG_FILE="$2"; shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1; shift
+            ;;
+        +@*|+*|-*)
+            # Distinguish dependency tokens (+mod, +@prof, -mod) from unknown flags (--foo).
+            if [[ "$1" == --* ]]; then
+                echo "Invalid option: $1" >&2; usage
+            elif [[ "$1" == -* && -z "${PROJECT_NAME}" && ${#1} -eq 2 ]]; then
+                echo "Invalid option: $1" >&2; usage
+            fi
+            RAW_TOKENS+=("$1"); shift
+            ;;
+        *)
+            if [[ -z "${PROJECT_NAME}" ]]; then
+                PROJECT_NAME="$1"
+            else
+                echo "Unexpected argument: $1" >&2; usage
+            fi
+            shift
             ;;
     esac
 done
-shift $((OPTIND - 1))
 
 # Enable debugging if requested.
 if [[ ${SCRIPT_DEBUG} -eq 1 ]]; then
@@ -179,13 +210,188 @@ if [[ ${IGNORE_SCRIPT_ERRORS} -eq 0 ]]; then
 fi
 
 # Ensure a project name is provided.
-if [[ $# -lt 1 ]]; then
+if [[ -z "${PROJECT_NAME}" ]]; then
     echo "Error: Project name is required." >&2
     usage
 fi
 
-PROJECT_NAME="$1"
-shift
+# Version comparison helpers (using sort -V).
+ver_ge() {
+    [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
+}
+
+ver_max() {
+    ver_ge "$1" "$2" && echo "$1" || echo "$2"
+}
+
+# Catalog associative arrays.
+declare -A MOD_URL MOD_VERSION MOD_COMMIT MOD_INTEGRATION MOD_TARGET MOD_MIN_CMAKE
+declare -A MOD_SYSTEM MOD_EXCLUDE MOD_SCOPE MOD_LINK_SCOPE MOD_INCLUDE MOD_PATH
+declare -A MOD_CMAKE_OPTS MOD_SOURCES MOD_IMPL_DEFINES MOD_CUSTOM_CMAKE PROFILE_MODULES
+
+load_catalog() {
+    local file="$1" cur_type="" cur_name="" line key val
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        if [[ "$line" =~ ^\[(module|profile)[[:space:]]+\"([^\"]+)\"\]$ ]]; then
+            cur_type="${BASH_REMATCH[1]}"
+            cur_name="${BASH_REMATCH[2]}"
+            continue
+        fi
+        if [[ "$line" =~ ^([a-zA-Z0-9_-]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            if [[ "$cur_type" == "profile" && "$key" == "modules" ]]; then
+                PROFILE_MODULES["$cur_name"]="$val"
+            elif [[ "$cur_type" == "module" ]]; then
+                case "$key" in
+                    url)             MOD_URL["$cur_name"]="$val" ;;
+                    version)         MOD_VERSION["$cur_name"]="$val" ;;
+                    commit)          MOD_COMMIT["$cur_name"]="$val" ;;
+                    integration)     MOD_INTEGRATION["$cur_name"]="$val" ;;
+                    target)          MOD_TARGET["$cur_name"]="$val" ;;
+                    min-cmake)       MOD_MIN_CMAKE["$cur_name"]="$val" ;;
+                    system)          MOD_SYSTEM["$cur_name"]="$val" ;;
+                    exclude-from-all) MOD_EXCLUDE["$cur_name"]="$val" ;;
+                    scope)           MOD_SCOPE["$cur_name"]="$val" ;;
+                    link-scope)      MOD_LINK_SCOPE["$cur_name"]="$val" ;;
+                    include)         MOD_INCLUDE["$cur_name"]="$val" ;;
+                    path)            MOD_PATH["$cur_name"]="$val" ;;
+                    custom-cmake)    MOD_CUSTOM_CMAKE["$cur_name"]="$val" ;;
+                    cmake-option)    MOD_CMAKE_OPTS["$cur_name"]+="${val}"$'\n' ;;
+                    source)          MOD_SOURCES["$cur_name"]+="${val}"$'\n' ;;
+                    impl-define)     MOD_IMPL_DEFINES["$cur_name"]+="${val}"$'\n' ;;
+                esac
+            fi
+        fi
+    done < "$file"
+}
+
+SELECTED_ORDER=()
+declare -A SELECTED_REFS
+
+add_module_selection() {
+    local mod="$1" ref="$2"
+    if [[ -z "${MOD_URL[$mod]+x}" ]]; then
+        echo "Error: Unknown module '$mod' (not found in ${CATALOG_FILE})." >&2
+        exit 1
+    fi
+    if [[ -z "${SELECTED_REFS[$mod]+x}" ]]; then
+        SELECTED_ORDER+=("$mod")
+        SELECTED_REFS["$mod"]="$ref"
+    elif [[ -n "$ref" ]]; then
+        SELECTED_REFS["$mod"]="$ref"
+    fi
+}
+
+remove_module_selection() {
+    local mod="$1" new_order=() m
+    unset "SELECTED_REFS[$mod]"
+    for m in "${SELECTED_ORDER[@]}"; do
+        [[ "$m" == "$mod" ]] || new_order+=("$m")
+    done
+    SELECTED_ORDER=("${new_order[@]}")
+}
+
+if [[ ${#RAW_TOKENS[@]} -gt 0 ]]; then
+    load_catalog "${CATALOG_FILE}"
+    for tok in "${RAW_TOKENS[@]}"; do
+        if [[ "$tok" == +@* ]]; then
+            prof="${tok#+@}"
+            if [[ -z "${PROFILE_MODULES[$prof]+x}" ]]; then
+                echo "Error: Unknown profile '$prof' in ${CATALOG_FILE}." >&2
+                exit 1
+            fi
+            for pm in ${PROFILE_MODULES[$prof]}; do
+                add_module_selection "$pm" ""
+            done
+        elif [[ "$tok" == +* ]]; then
+            spec="${tok#+}"
+            if [[ "$spec" == *@* ]]; then
+                add_module_selection "${spec%%@*}" "${spec#*@}"
+            else
+                add_module_selection "$spec" ""
+            fi
+        elif [[ "$tok" == -* ]]; then
+            remove_module_selection "${tok#-}"
+        fi
+    done
+fi
+
+# Compute required minimum CMake version.
+REQUIRED_CMAKE_MIN="3.16"
+if [[ "${DEFAULT_CXX_STD}" == "26" ]]; then
+    REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "3.25")"
+elif [[ "${DEFAULT_CXX_STD}" == "23" ]]; then
+    REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "3.20")"
+fi
+for mod in "${SELECTED_ORDER[@]}"; do
+    if [[ -n "${MOD_MIN_CMAKE[$mod]:-}" ]]; then
+        REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "${MOD_MIN_CMAKE[$mod]}")"
+    fi
+done
+
+CMAKE_MIN="${REQUIRED_CMAKE_MIN}"
+if [[ -n "${USER_CMAKE_MIN}" ]]; then
+    if ! ver_ge "${USER_CMAKE_MIN}" "${REQUIRED_CMAKE_MIN}"; then
+        echo "Error: --cmake-min ${USER_CMAKE_MIN} is incompatible; selected features/modules require at least CMake ${REQUIRED_CMAKE_MIN}." >&2
+        exit 1
+    fi
+    CMAKE_MIN="${USER_CMAKE_MIN}"
+fi
+
+# Resolve a module's requested ref (default commit, explicit SHA, or tag/branch via git ls-remote).
+resolve_ref() {
+    local mod="$1" ref="${SELECTED_REFS[$1]}" url="${MOD_URL[$1]}" sha=""
+    if [[ -z "$ref" ]]; then
+        echo "${MOD_COMMIT[$mod]}"
+        return 0
+    fi
+    if [[ "$ref" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "$ref"
+        return 0
+    fi
+    local ls_out
+    ls_out="$(git ls-remote "$url" "refs/tags/${ref}^{}" "refs/tags/${ref}" "refs/heads/${ref}" 2>/dev/null || true)"
+    sha="$(printf '%s\n' "$ls_out" | awk -v r="$ref" '
+        $2 == "refs/tags/" r "^{}" { peeled=$1 }
+        $2 == "refs/tags/" r       { tag=$1 }
+        $2 == "refs/heads/" r      { head=$1 }
+        END {
+            if (peeled != "") print peeled;
+            else if (tag != "") print tag;
+            else if (head != "") print head;
+        }')"
+    if [[ -z "$sha" ]]; then
+        echo "Error: Could not resolve ref '${ref}' for module '${mod}' (${url})." >&2
+        return 1
+    fi
+    echo "$sha"
+}
+
+declare -A RESOLVED_COMMITS
+for mod in "${SELECTED_ORDER[@]}"; do
+    RESOLVED_COMMITS["$mod"]="$(resolve_ref "$mod")" || exit 1
+done
+
+if [[ ${DRY_RUN} -eq 1 ]]; then
+    echo "Dry run for project '${PROJECT_NAME}' (CMake >= ${CMAKE_MIN}, C${DEFAULT_C_STD}, C++${DEFAULT_CXX_STD}):"
+    if [[ ${#SELECTED_ORDER[@]} -eq 0 ]]; then
+        echo "  (no vendor modules selected)"
+    else
+        for mod in "${SELECTED_ORDER[@]}"; do
+            ref="${SELECTED_REFS[$mod]}"
+            label="${ref:-${MOD_VERSION[$mod]:-default}}"
+            path="${MOD_PATH[$mod]:-vendor/${mod}}"
+            echo "  - ${mod} (${label}) -> ${RESOLVED_COMMITS[$mod]} [${path}]"
+        done
+    fi
+    exit 0
+fi
 
 # Function to validate project name.
 validate_project_name() {
@@ -240,6 +446,128 @@ mkdir -p "${PROJECT_DIR}/include" "${PROJECT_DIR}/src" "${PROJECT_DIR}/build" "$
 cd "${PROJECT_DIR}" || { echo "Failed to enter directory ${PROJECT_DIR}"; exit 1; }
 git init
 
+# Add vendor submodules and build CMake vendor snippets if modules were selected.
+VENDOR_CMAKE_BLOCK=""
+LIB_LINK_LINES=""
+HAS_VENDOR_GTEST=0
+
+emit_add_subdir() {
+    local path="$1" exclude="$2" sys="$3" indent="$4"
+    local args="${path}"
+    [[ "$exclude" == "true" ]] && args+=" EXCLUDE_FROM_ALL"
+    if [[ "$sys" == "true" ]]; then
+        if ver_ge "${CMAKE_MIN}" "3.25"; then
+            printf '%sadd_subdirectory(%s SYSTEM)\n' "$indent" "$args"
+        else
+            printf '%sif(CMAKE_VERSION VERSION_GREATER_EQUAL "3.25")\n' "$indent"
+            printf '%s    add_subdirectory(%s SYSTEM)\n' "$indent" "$args"
+            printf '%selse()\n' "$indent"
+            printf '%s    add_subdirectory(%s)\n' "$indent" "$args"
+            printf '%sendif()\n' "$indent"
+        fi
+    else
+        printf '%sadd_subdirectory(%s)\n' "$indent" "$args"
+    fi
+}
+
+if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
+    mkdir -p vendor
+    for mod in "${SELECTED_ORDER[@]}"; do
+        url="${MOD_URL[$mod]}"
+        path="${MOD_PATH[$mod]:-vendor/${mod}}"
+        sha="${RESOLVED_COMMITS[$mod]}"
+        integ="${MOD_INTEGRATION[$mod]:-cmake}"
+        target="${MOD_TARGET[$mod]:-$mod}"
+        sys="${MOD_SYSTEM[$mod]:-true}"
+        exclude="${MOD_EXCLUDE[$mod]:-true}"
+        scope="${MOD_SCOPE[$mod]:-lib}"
+        link_scope="${MOD_LINK_SCOPE[$mod]:-PUBLIC}"
+
+        git submodule add "$url" "$path"
+        git -C "$path" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1 || {
+            echo "Error: Commit '${sha}' not found in module '${mod}' (${url})." >&2
+            exit 1
+        }
+        git -C "$path" checkout --detach "$sha"
+        git add "$path"
+
+        [[ "$mod" == "googletest" ]] && HAS_VENDOR_GTEST=1
+        [[ "$scope" == "lib" ]] && LIB_LINK_LINES+="    ${target}"$'\n'
+
+        VENDOR_CMAKE_BLOCK+=$'\n'"# ${mod}"$'\n'
+        indent=""
+        if [[ "$scope" == "test" ]]; then
+            VENDOR_CMAKE_BLOCK+="if(ENABLE_TESTS)"$'\n'
+            indent="    "
+        fi
+
+        case "$integ" in
+            cmake)
+                while IFS= read -r opt_line; do
+                    [[ -z "$opt_line" ]] && continue
+                    opt_name="${opt_line%%:*}"
+                    opt_rest="${opt_line#*:}"
+                    opt_type="${opt_rest%%=*}"
+                    opt_val="${opt_rest#*=}"
+                    VENDOR_CMAKE_BLOCK+="${indent}set(${opt_name} ${opt_val} CACHE ${opt_type} \"\")"$'\n'
+                done <<< "${MOD_CMAKE_OPTS[$mod]:-}"
+                VENDOR_CMAKE_BLOCK+="$(emit_add_subdir "$path" "$exclude" "$sys" "$indent")"$'\n'
+                ;;
+            header-only)
+                inc_sub="${MOD_INCLUDE[$mod]:-.}"
+                inc_path="\${PROJECT_SOURCE_DIR}/${path}"
+                [[ "$inc_sub" != "." ]] && inc_path+="/${inc_sub}"
+                sys_kw=""; [[ "$sys" == "true" ]] && sys_kw="SYSTEM "
+                VENDOR_CMAKE_BLOCK+="${indent}add_library(${target} INTERFACE)"$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent}target_include_directories(${target} ${sys_kw}INTERFACE"$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent}    \"${inc_path}\""$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent})"$'\n'
+                ;;
+            sources)
+                inc_sub="${MOD_INCLUDE[$mod]:-.}"
+                inc_path="\${PROJECT_SOURCE_DIR}/${path}"
+                [[ "$inc_sub" != "." ]] && inc_path+="/${inc_sub}"
+                sys_kw=""; [[ "$sys" == "true" ]] && sys_kw="SYSTEM "
+                src_list=""
+                if [[ -n "${MOD_IMPL_DEFINES[$mod]:-}" ]]; then
+                    mkdir -p vendor_integrations
+                    impl_file="vendor_integrations/${mod}_impl.cpp"
+                    : > "$impl_file"
+                    while IFS= read -r def_line; do
+                        [[ -z "$def_line" ]] && continue
+                        printf '#define %s\n#include <%s>\n\n' "${def_line%%:*}" "${def_line#*:}" >> "$impl_file"
+                    done <<< "${MOD_IMPL_DEFINES[$mod]}"
+                    src_list+="    ${impl_file}"$'\n'
+                fi
+                while IFS= read -r src_line; do
+                    [[ -z "$src_line" ]] && continue
+                    src_list+="    \"\${PROJECT_SOURCE_DIR}/${path}/${src_line}\""$'\n'
+                done <<< "${MOD_SOURCES[$mod]:-}"
+                VENDOR_CMAKE_BLOCK+="${indent}add_library(${target} STATIC"$'\n'
+                VENDOR_CMAKE_BLOCK+="${src_list}${indent})"$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent}target_include_directories(${target} ${sys_kw}PUBLIC"$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent}    \"${inc_path}\""$'\n'
+                VENDOR_CMAKE_BLOCK+="${indent})"$'\n'
+                ;;
+            custom)
+                custom_src="${MOD_CUSTOM_CMAKE[$mod]:-${SCRIPT_DIR}/templates/${mod}.cmake}"
+                if [[ -f "$custom_src" ]]; then
+                    VENDOR_CMAKE_BLOCK+="$(cat "$custom_src")"$'\n'
+                else
+                    echo "Error: Custom CMake template '${custom_src}' not found for '${mod}'." >&2
+                    exit 1
+                fi
+                ;;
+            *)
+                echo "Error: Unknown integration type '${integ}' for module '${mod}'." >&2
+                exit 1
+                ;;
+        esac
+
+        [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+    done
+fi
+
 # Create .gitignore if it doesn't already exist.
 if [[ ! -f .gitignore ]]; then
     cat <<'EOF' > .gitignore
@@ -291,16 +619,42 @@ fi
 
 # Create the main CMakeLists.txt if it does not exist.
 if [[ ! -f CMakeLists.txt ]]; then
-    cat <<EOF > CMakeLists.txt
-cmake_minimum_required(VERSION 3.12)
-project(${PROJECT_NAME} C CXX)
+    {
+        cat <<EOF
+# ============================================================
+# Project header
+# ============================================================
 
-set(CMAKE_CXX_STANDARD ${DEFAULT_CXX_STD})
-set(CMAKE_C_STANDARD ${DEFAULT_C_STD})
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+cmake_minimum_required(VERSION ${CMAKE_MIN})
+project(${PROJECT_NAME} LANGUAGES C CXX)
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_CXX_EXTENSIONS ${ENABLE_CXX_EXTENSIONS})
+
+option(ENABLE_TESTS "Enable tests" ON)
+EOF
+
+        if [[ -n "${VENDOR_CMAKE_BLOCK}" ]]; then
+            cat <<EOF
+
+# ============================================================
+# Vendor dependencies
+# ============================================================
+${VENDOR_CMAKE_BLOCK}
+EOF
+        fi
+
+        cat <<EOF
+
+# ============================================================
+# Project configuration
+# ============================================================
+
+set(CMAKE_C_STANDARD ${DEFAULT_C_STD})
+set(CMAKE_CXX_STANDARD ${DEFAULT_CXX_STD})
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ${ENABLE_C_EXTENSIONS})
+set(CMAKE_CXX_EXTENSIONS ${ENABLE_CXX_EXTENSIONS})
 
 if ("\${CMAKE_BUILD_TYPE}" STREQUAL "Debug")
     set(SHOULD_ENABLE_SANITIZERS ON)
@@ -308,7 +662,6 @@ else()
     set(SHOULD_ENABLE_SANITIZERS OFF)
 endif()
 
-option(ENABLE_TESTS "Enable tests" ON)
 option(ENABLE_SANITIZERS "Enable sanitizers" \${SHOULD_ENABLE_SANITIZERS})
 
 if (\${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
@@ -322,21 +675,7 @@ elseif (\${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")
     add_compile_options(-Werror -Weverything -Wno-c++98-compat -Wno-c++98-compat-pedantic -Wno-padded -Wno-global-constructors -Wno-exit-time-destructors -Wno-weak-vtables -Wno-documentation -Wno-documentation-unknown-command)
 endif()
 
-if(ENABLE_TESTS)
-    include(CTest)
-    enable_testing()
-    find_package(GTest QUIET)
-    if(GTest_FOUND)
-        message(STATUS "GTest found, enabling tests")
-        include(GoogleTest)
-    else()
-        message(WARNING "GTest not found, tests will be disabled. Install GTest to enable testing.")
-        set(ENABLE_TESTS OFF)
-    endif()
-endif()
-
 if(ENABLE_SANITIZERS)
-    # Common sanitizer flags for better security and debugging
     set(SANITIZER_FLAGS
         -fno-omit-frame-pointer
         -fsanitize=address
@@ -373,59 +712,101 @@ if(ENABLE_SANITIZERS)
     endif()
 endif()
 
-# Add the include directory.
-include_directories(include)
+# ============================================================
+# Project sources
+# ============================================================
 
-# Enable precompiled headers if supported
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16")
-    # Modern CMake precompiled header support
-    set(PCH_HEADER "include/stdafx.hpp")
-    if(EXISTS "\${CMAKE_CURRENT_SOURCE_DIR}/\${PCH_HEADER}")
-        message(STATUS "Using precompiled header: \${PCH_HEADER}")
-        # We'll set this after creating the targets
-    endif()
-endif()
+file(GLOB_RECURSE PROJECT_SOURCES
+    "\${PROJECT_SOURCE_DIR}/src/*.cpp"
+)
 
-# Function to filter out excluded files.
-function(filter_out excluded output)
-    set(result "")
-    foreach(file \${\${output}})
-        if(NOT "\${file}" IN_LIST \${excluded})
-            list(APPEND result \${file})
-        endif()
-    endforeach()
-    set(\${output} "\${result}" PARENT_SCOPE)
-endfunction()
+list(REMOVE_ITEM PROJECT_SOURCES
+    "\${PROJECT_SOURCE_DIR}/src/main.cpp"
+)
 
-# Gather all source files.
-file(GLOB_RECURSE SOURCES "\${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-set(EXCLUDE_FILES "\${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
-filter_out(EXCLUDE_FILES SOURCES)
+message(STATUS "Sources: \${PROJECT_SOURCES}")
 
-message(STATUS "Sources: \${SOURCES}")
+add_library(${PROJECT_NAME}_lib STATIC \${PROJECT_SOURCES})
+add_executable(${PROJECT_NAME} src/main.cpp)
 
-add_library(${PROJECT_NAME}_lib STATIC \${SOURCES})
-add_executable(${PROJECT_NAME} "src/main.cpp")
-target_link_libraries(${PROJECT_NAME} ${PROJECT_NAME}_lib)
+# ============================================================
+# Target configuration and linking
+# ============================================================
 
-# Set up precompiled headers if supported and available
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16" AND EXISTS "\${CMAKE_CURRENT_SOURCE_DIR}/include/stdafx.hpp")
-    target_precompile_headers(${PROJECT_NAME}_lib PRIVATE "include/stdafx.hpp")
-    target_precompile_headers(${PROJECT_NAME} REUSE_FROM ${PROJECT_NAME}_lib)
+target_include_directories(${PROJECT_NAME}_lib PUBLIC
+    "\${PROJECT_SOURCE_DIR}/include"
+)
+EOF
+
+        if [[ -n "${LIB_LINK_LINES}" ]]; then
+            printf '\ntarget_link_libraries(%s_lib PUBLIC\n%s)\n' "${PROJECT_NAME}" "${LIB_LINK_LINES}"
+        fi
+
+        cat <<EOF
+
+target_link_libraries(${PROJECT_NAME} PRIVATE
+    ${PROJECT_NAME}_lib
+)
+
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16" AND EXISTS "\${PROJECT_SOURCE_DIR}/include/stdafx.hpp")
+    target_precompile_headers(${PROJECT_NAME}_lib PRIVATE
+        "\${PROJECT_SOURCE_DIR}/include/stdafx.hpp"
+    )
+    target_precompile_headers(${PROJECT_NAME} REUSE_FROM
+        ${PROJECT_NAME}_lib
+    )
     message(STATUS "Precompiled headers enabled for faster compilation")
 endif()
 
-if(ENABLE_TESTS AND GTest_FOUND)
+# ============================================================
+# Tests
+# ============================================================
+EOF
+
+        if [[ ${HAS_VENDOR_GTEST} -eq 1 ]]; then
+            cat <<EOF
+
+if(ENABLE_TESTS)
+    enable_testing()
+    include(GoogleTest)
     add_subdirectory(tests)
 endif()
 EOF
+        else
+            cat <<EOF
+
+if(ENABLE_TESTS)
+    include(CTest)
+    enable_testing()
+    find_package(GTest QUIET)
+    if(GTest_FOUND)
+        message(STATUS "GTest found, enabling tests")
+        include(GoogleTest)
+        add_subdirectory(tests)
+    else()
+        message(WARNING "GTest not found, tests will be disabled. Install GTest to enable testing.")
+        set(ENABLE_TESTS OFF)
+    endif()
+endif()
+EOF
+        fi
+    } > CMakeLists.txt
 fi
 
 # Create tests/CMakeLists.txt if it doesn't exist.
 if [[ ! -f tests/CMakeLists.txt ]]; then
+    gtest_targets="GTest::GTest GTest::Main"
+    [[ ${HAS_VENDOR_GTEST} -eq 1 ]] && gtest_targets="GTest::gtest_main"
     cat <<EOF > tests/CMakeLists.txt
-add_executable(${PROJECT_NAME}_tests test.cpp)
-target_link_libraries(${PROJECT_NAME}_tests ${PROJECT_NAME}_lib GTest::GTest GTest::Main)
+add_executable(${PROJECT_NAME}_tests
+    test.cpp
+)
+
+target_link_libraries(${PROJECT_NAME}_tests PRIVATE
+    ${PROJECT_NAME}_lib
+    ${gtest_targets}
+)
+
 gtest_discover_tests(${PROJECT_NAME}_tests)
 EOF
 fi
