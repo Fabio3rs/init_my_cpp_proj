@@ -19,6 +19,7 @@ Options:
   -x <CXX_STANDARD>     Set the default C++ standard (default: 20).
   --cmake-min <VERSION> Set minimum required CMake version.
   --catalog <PATH>      Path to catalog.ini (default: catalog.ini next to script).
+  --fetch-content       Use CMake FetchContent instead of git submodules.
   --dry-run             Show resolved dependencies and CMake version without creating files.
 EOF
     exit 1
@@ -136,6 +137,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PROJECT_DIR=""
 PROJECT_NAME=""
 DRY_RUN=0
+FETCH_CONTENT=0
 USER_CMAKE_MIN=""
 CATALOG_FILE="${INITCPP_CATALOG:-${SCRIPT_DIR}/catalog.ini}"
 RAW_TOKENS=()
@@ -178,6 +180,9 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dry-run)
             DRY_RUN=1; shift
+            ;;
+        --fetch-content)
+            FETCH_CONTENT=1; shift
             ;;
         +@*|+*|-*)
             # Distinguish dependency tokens (+mod, +@prof, -mod) from unknown flags (--foo).
@@ -333,6 +338,9 @@ for mod in "${SELECTED_ORDER[@]}"; do
     if [[ -n "${MOD_MIN_CMAKE[$mod]:-}" ]]; then
         REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "${MOD_MIN_CMAKE[$mod]}")"
     fi
+    if [[ ${FETCH_CONTENT} -eq 1 && "${MOD_INTEGRATION[$mod]:-cmake}" != "cmake" ]]; then
+        REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "3.18")"
+    fi
 done
 
 CMAKE_MIN="${REQUIRED_CMAKE_MIN}"
@@ -379,15 +387,17 @@ for mod in "${SELECTED_ORDER[@]}"; do
 done
 
 if [[ ${DRY_RUN} -eq 1 ]]; then
-    echo "Dry run for project '${PROJECT_NAME}' (CMake >= ${CMAKE_MIN}, C${DEFAULT_C_STD}, C++${DEFAULT_CXX_STD}):"
+    mode="submodule"; [[ ${FETCH_CONTENT} -eq 1 ]] && mode="fetch-content"
+    echo "Dry run for project '${PROJECT_NAME}' (CMake >= ${CMAKE_MIN}, C${DEFAULT_C_STD}, C++${DEFAULT_CXX_STD}, ${mode}):"
     if [[ ${#SELECTED_ORDER[@]} -eq 0 ]]; then
         echo "  (no vendor modules selected)"
     else
         for mod in "${SELECTED_ORDER[@]}"; do
             ref="${SELECTED_REFS[$mod]}"
             label="${ref:-${MOD_VERSION[$mod]:-default}}"
-            path="${MOD_PATH[$mod]:-vendor/${mod}}"
-            echo "  - ${mod} (${label}) -> ${RESOLVED_COMMITS[$mod]} [${path}]"
+            loc="${MOD_PATH[$mod]:-vendor/${mod}}"
+            [[ ${FETCH_CONTENT} -eq 1 ]] && loc="FetchContent"
+            echo "  - ${mod} (${label}) -> ${RESOLVED_COMMITS[$mod]} [${loc}]"
         done
     fi
     exit 0
@@ -471,7 +481,12 @@ emit_add_subdir() {
 }
 
 if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
-    mkdir -p vendor
+    [[ ${FETCH_CONTENT} -eq 0 ]] && mkdir -p vendor
+    FC_DECLARE_BLOCK=""
+    FC_TARGETS_BLOCK=""
+    FC_MAKE_LIB=""
+    FC_MAKE_TEST=""
+
     for mod in "${SELECTED_ORDER[@]}"; do
         url="${MOD_URL[$mod]}"
         path="${MOD_PATH[$mod]:-vendor/${mod}}"
@@ -483,49 +498,101 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
         scope="${MOD_SCOPE[$mod]:-lib}"
         link_scope="${MOD_LINK_SCOPE[$mod]:-PUBLIC}"
 
-        git submodule add "$url" "$path"
-        git -C "$path" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1 || {
-            echo "Error: Commit '${sha}' not found in module '${mod}' (${url})." >&2
-            exit 1
-        }
-        git -C "$path" checkout --detach "$sha"
-        git add "$path"
+        if [[ ${FETCH_CONTENT} -eq 0 ]]; then
+            git submodule add "$url" "$path"
+            git -C "$path" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1 || {
+                echo "Error: Commit '${sha}' not found in module '${mod}' (${url})." >&2
+                exit 1
+            }
+            git -C "$path" checkout --detach "$sha"
+            git add "$path"
+            src_root="\${PROJECT_SOURCE_DIR}/${path}"
+        else
+            src_root="\${${mod}_SOURCE_DIR}"
+        fi
 
         [[ "$mod" == "googletest" ]] && HAS_VENDOR_GTEST=1
         [[ "$scope" == "lib" ]] && LIB_LINK_LINES+="    ${target}"$'\n'
 
-        VENDOR_CMAKE_BLOCK+=$'\n'"# ${mod}"$'\n'
         indent=""
         if [[ "$scope" == "test" ]]; then
-            VENDOR_CMAKE_BLOCK+="if(ENABLE_TESTS)"$'\n'
             indent="    "
         fi
 
+        # Acquisition block (FetchContent_Declare or submodule CMake options/add_subdirectory).
+        if [[ ${FETCH_CONTENT} -eq 1 ]]; then
+            FC_DECLARE_BLOCK+=$'\n'"# ${mod}"$'\n'
+            [[ "$scope" == "test" ]] && FC_DECLARE_BLOCK+="if(ENABLE_TESTS)"$'\n'
+            while IFS= read -r opt_line; do
+                [[ -z "$opt_line" ]] && continue
+                opt_name="${opt_line%%:*}"
+                opt_rest="${opt_line#*:}"
+                opt_type="${opt_rest%%=*}"
+                opt_val="${opt_rest#*=}"
+                FC_DECLARE_BLOCK+="${indent}set(${opt_name} ${opt_val} CACHE ${opt_type} \"\")"$'\n'
+            done <<< "${MOD_CMAKE_OPTS[$mod]:-}"
+
+            FC_DECLARE_BLOCK+="${indent}FetchContent_Declare("$'\n'
+            FC_DECLARE_BLOCK+="${indent}    ${mod}"$'\n'
+            FC_DECLARE_BLOCK+="${indent}    GIT_REPOSITORY ${url}"$'\n'
+            FC_DECLARE_BLOCK+="${indent}    GIT_TAG ${sha}"$'\n'
+            [[ "$integ" != "cmake" ]] && FC_DECLARE_BLOCK+="${indent}    SOURCE_SUBDIR _initcpp_no_cmake"$'\n'
+            if [[ "$sys" == "true" ]]; then
+                if ver_ge "${CMAKE_MIN}" "3.25"; then
+                    FC_DECLARE_BLOCK+="${indent}    SYSTEM"$'\n'
+                else
+                    FC_DECLARE_BLOCK+="${indent}    \${_initcpp_fc_sys}"$'\n'
+                fi
+            fi
+            if [[ "$exclude" == "true" ]]; then
+                if ver_ge "${CMAKE_MIN}" "3.28"; then
+                    FC_DECLARE_BLOCK+="${indent}    EXCLUDE_FROM_ALL"$'\n'
+                else
+                    FC_DECLARE_BLOCK+="${indent}    \${_initcpp_fc_excl}"$'\n'
+                fi
+            fi
+            FC_DECLARE_BLOCK+="${indent})"$'\n'
+            [[ "$scope" == "test" ]] && FC_DECLARE_BLOCK+="endif()"$'\n'
+
+            if [[ "$scope" == "test" ]]; then
+                FC_MAKE_TEST+=" ${mod}"
+            else
+                FC_MAKE_LIB+=" ${mod}"
+            fi
+        else
+            VENDOR_CMAKE_BLOCK+=$'\n'"# ${mod}"$'\n'
+            [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="if(ENABLE_TESTS)"$'\n'
+        fi
+
+        # Integration block (shared for header-only, sources, custom; cmake only for submodule).
+        mod_target_block=""
         case "$integ" in
             cmake)
-                while IFS= read -r opt_line; do
-                    [[ -z "$opt_line" ]] && continue
-                    opt_name="${opt_line%%:*}"
-                    opt_rest="${opt_line#*:}"
-                    opt_type="${opt_rest%%=*}"
-                    opt_val="${opt_rest#*=}"
-                    VENDOR_CMAKE_BLOCK+="${indent}set(${opt_name} ${opt_val} CACHE ${opt_type} \"\")"$'\n'
-                done <<< "${MOD_CMAKE_OPTS[$mod]:-}"
-                VENDOR_CMAKE_BLOCK+="$(emit_add_subdir "$path" "$exclude" "$sys" "$indent")"$'\n'
+                if [[ ${FETCH_CONTENT} -eq 0 ]]; then
+                    while IFS= read -r opt_line; do
+                        [[ -z "$opt_line" ]] && continue
+                        opt_name="${opt_line%%:*}"
+                        opt_rest="${opt_line#*:}"
+                        opt_type="${opt_rest%%=*}"
+                        opt_val="${opt_rest#*=}"
+                        VENDOR_CMAKE_BLOCK+="${indent}set(${opt_name} ${opt_val} CACHE ${opt_type} \"\")"$'\n'
+                    done <<< "${MOD_CMAKE_OPTS[$mod]:-}"
+                    VENDOR_CMAKE_BLOCK+="$(emit_add_subdir "$path" "$exclude" "$sys" "$indent")"$'\n'
+                fi
                 ;;
             header-only)
                 inc_sub="${MOD_INCLUDE[$mod]:-.}"
-                inc_path="\${PROJECT_SOURCE_DIR}/${path}"
+                inc_path="${src_root}"
                 [[ "$inc_sub" != "." ]] && inc_path+="/${inc_sub}"
                 sys_kw=""; [[ "$sys" == "true" ]] && sys_kw="SYSTEM "
-                VENDOR_CMAKE_BLOCK+="${indent}add_library(${target} INTERFACE)"$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent}target_include_directories(${target} ${sys_kw}INTERFACE"$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent}    \"${inc_path}\""$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent})"$'\n'
+                mod_target_block+="${indent}add_library(${target} INTERFACE)"$'\n'
+                mod_target_block+="${indent}target_include_directories(${target} ${sys_kw}INTERFACE"$'\n'
+                mod_target_block+="${indent}    \"${inc_path}\""$'\n'
+                mod_target_block+="${indent})"$'\n'
                 ;;
             sources)
                 inc_sub="${MOD_INCLUDE[$mod]:-.}"
-                inc_path="\${PROJECT_SOURCE_DIR}/${path}"
+                inc_path="${src_root}"
                 [[ "$inc_sub" != "." ]] && inc_path+="/${inc_sub}"
                 sys_kw=""; [[ "$sys" == "true" ]] && sys_kw="SYSTEM "
                 src_list=""
@@ -541,18 +608,19 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
                 fi
                 while IFS= read -r src_line; do
                     [[ -z "$src_line" ]] && continue
-                    src_list+="    \"\${PROJECT_SOURCE_DIR}/${path}/${src_line}\""$'\n'
+                    src_list+="    \"${src_root}/${src_line}\""$'\n'
                 done <<< "${MOD_SOURCES[$mod]:-}"
-                VENDOR_CMAKE_BLOCK+="${indent}add_library(${target} STATIC"$'\n'
-                VENDOR_CMAKE_BLOCK+="${src_list}${indent})"$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent}target_include_directories(${target} ${sys_kw}PUBLIC"$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent}    \"${inc_path}\""$'\n'
-                VENDOR_CMAKE_BLOCK+="${indent})"$'\n'
+                mod_target_block+="${indent}add_library(${target} STATIC"$'\n'
+                mod_target_block+="${src_list}${indent})"$'\n'
+                mod_target_block+="${indent}target_include_directories(${target} ${sys_kw}PUBLIC"$'\n'
+                mod_target_block+="${indent}    \"${inc_path}\""$'\n'
+                mod_target_block+="${indent})"$'\n'
                 ;;
             custom)
                 custom_src="${MOD_CUSTOM_CMAKE[$mod]:-${SCRIPT_DIR}/templates/${mod}.cmake}"
                 if [[ -f "$custom_src" ]]; then
-                    VENDOR_CMAKE_BLOCK+="$(cat "$custom_src")"$'\n'
+                    mod_target_block+="${indent}set(INITCPP_${mod}_SOURCE_DIR \"${src_root}\")"$'\n'
+                    mod_target_block+="$(cat "$custom_src")"$'\n'
                 else
                     echo "Error: Custom CMake template '${custom_src}' not found for '${mod}'." >&2
                     exit 1
@@ -564,8 +632,44 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
                 ;;
         esac
 
-        [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+        if [[ ${FETCH_CONTENT} -eq 1 ]]; then
+            if [[ -n "$mod_target_block" ]]; then
+                FC_TARGETS_BLOCK+=$'\n'"# ${mod} targets"$'\n'
+                [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="if(ENABLE_TESTS)"$'\n'
+                FC_TARGETS_BLOCK+="${mod_target_block}"
+                [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="endif()"$'\n'
+            fi
+        else
+            VENDOR_CMAKE_BLOCK+="${mod_target_block}"
+            [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+        fi
     done
+
+    if [[ ${FETCH_CONTENT} -eq 1 ]]; then
+        VENDOR_CMAKE_BLOCK=$'\n'"include(FetchContent)"$'\n'
+        if ! ver_ge "${CMAKE_MIN}" "3.25"; then
+            VENDOR_CMAKE_BLOCK+=$'\n'"set(_initcpp_fc_sys \"\")"$'\n'
+            VENDOR_CMAKE_BLOCK+="if(CMAKE_VERSION VERSION_GREATER_EQUAL \"3.25\")"$'\n'
+            VENDOR_CMAKE_BLOCK+="    set(_initcpp_fc_sys SYSTEM)"$'\n'
+            VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+        fi
+        if ! ver_ge "${CMAKE_MIN}" "3.28"; then
+            VENDOR_CMAKE_BLOCK+=$'\n'"set(_initcpp_fc_excl \"\")"$'\n'
+            VENDOR_CMAKE_BLOCK+="if(CMAKE_VERSION VERSION_GREATER_EQUAL \"3.28\")"$'\n'
+            VENDOR_CMAKE_BLOCK+="    set(_initcpp_fc_excl EXCLUDE_FROM_ALL)"$'\n'
+            VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+        fi
+        VENDOR_CMAKE_BLOCK+="${FC_DECLARE_BLOCK}"
+        if [[ -n "${FC_MAKE_LIB}" ]]; then
+            VENDOR_CMAKE_BLOCK+=$'\n'"FetchContent_MakeAvailable(${FC_MAKE_LIB# })"$'\n'
+        fi
+        if [[ -n "${FC_MAKE_TEST}" ]]; then
+            VENDOR_CMAKE_BLOCK+=$'\n'"if(ENABLE_TESTS)"$'\n'
+            VENDOR_CMAKE_BLOCK+="    FetchContent_MakeAvailable(${FC_MAKE_TEST# })"$'\n'
+            VENDOR_CMAKE_BLOCK+="endif()"$'\n'
+        fi
+        VENDOR_CMAKE_BLOCK+="${FC_TARGETS_BLOCK}"
+    fi
 fi
 
 # Create .gitignore if it doesn't already exist.
