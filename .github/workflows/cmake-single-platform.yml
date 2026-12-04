@@ -58,3 +58,24 @@ jobs:
         ninja
         ./testproj
         ctest
+
+  catalog_pins:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v3
+      - run: ./initcpp.sh --validate-catalog
+
+  catalog_build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        acquisition: [submodule, fetch-content]
+    steps:
+      - uses: actions/checkout@v3
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgtest-dev xorg-dev libgl-dev python3-jinja2 liblua5.4-dev
+      - name: Build individual modules and the game profile
+        run: bash .github/scripts/test-catalog.sh "${{ matrix.acquisition }}"

@@ -42,7 +42,7 @@ Install for your user:
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-install -m 755 initcpp.sh "$HOME/.local/bin/initcpp"
+ln -s "$(pwd)/initcpp.sh" "$HOME/.local/bin/initcpp"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -51,7 +51,7 @@ If `~/.local/bin` is not already on your `PATH`, add the `export` line to your s
 Alternatively, install system-wide:
 
 ```bash
-sudo install -m 755 initcpp.sh /usr/local/bin/initcpp
+sudo ln -s "$(pwd)/initcpp.sh" /usr/local/bin/initcpp
 ```
 
 You can also run the script directly without installing it:
@@ -183,3 +183,34 @@ The generated configuration collects library sources from `src/*.cpp` recursivel
 ## License
 
 This project is distributed under the [MIT License](LICENSE), without warranty. Review the script before running it, especially its dependency installation commands.
+
+## Dependency catalog
+
+The default catalog and CMake templates live alongside the real script, so an
+installation via a symbolic link works from any directory. Override the catalog
+with `--catalog PATH` or `INITCPP_CATALOG` in that order.
+
+```bash
+initcpp -x 23 +@gamedev +@graphics +@testing +tracy TerraDosEncantados
+initcpp --fetch-content -x 23 +@gamedev +@graphics +@testing +tracy TerraDosEncantados
+```
+
+Run one command per project. Submodules record the selected commit in Git and
+FetchContent records it in the generated CMake file. Use `--dry-run` to preview the
+selection. The other profiles are `opengl`, `performance`, `physics`, and
+`scripting`. KTX and FastNoise2 are available as `+ktx` and `+fastnoise2`.
+
+GLAD requires Python 3 with Jinja2 and defaults to OpenGL Core 3.3. Change the
+generated API with `cmake -S . -B build -DINITCPP_GLAD_GL_VERSION=4.1`. GLFW
+requires development packages for the enabled window systems. On Ubuntu,
+install `xorg-dev`, `libwayland-dev` and `libxkbcommon-dev`, or disable the
+unused GLFW backend when configuring CMake. The sol2 headers require Lua
+development headers and linking Lua when the application uses them.
+
+ImGui defaults to a docking release with GLFW and OpenGL3 backends. Select a
+different release with `+imgui@<tag>`, or enable docking at runtime with
+`ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable`.
+
+Run `initcpp --validate-catalog` to verify catalog pins against the upstream
+repositories. Enable the Renovate GitHub App for this repository to receive
+catalog update PRs. Dependabot handles updates to GitHub Actions.

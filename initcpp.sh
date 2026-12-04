@@ -20,6 +20,7 @@ Options:
   --cmake-min <VERSION> Set minimum required CMake version.
   --catalog <PATH>      Path to catalog.ini (default: catalog.ini next to script).
   --fetch-content       Use CMake FetchContent instead of git submodules.
+  --validate-catalog    Verify catalog pins against upstream Git refs.
   --dry-run             Show resolved dependencies and CMake version without creating files.
 EOF
     exit 1
@@ -137,6 +138,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 PROJECT_DIR=""
 PROJECT_NAME=""
 DRY_RUN=0
+VALIDATE_CATALOG=0
 FETCH_CONTENT=0
 USER_CMAKE_MIN=""
 CATALOG_FILE="${INITCPP_CATALOG:-${SCRIPT_DIR}/catalog.ini}"
@@ -178,6 +180,9 @@ while [[ $# -gt 0 ]]; do
             [[ $# -lt 2 ]] && { echo "Option --catalog requires an argument." >&2; usage; }
             CATALOG_FILE="$2"; shift 2
             ;;
+        --validate-catalog)
+            VALIDATE_CATALOG=1; shift
+            ;;
         --dry-run)
             DRY_RUN=1; shift
             ;;
@@ -215,7 +220,7 @@ if [[ ${IGNORE_SCRIPT_ERRORS} -eq 0 ]]; then
 fi
 
 # Ensure a project name is provided.
-if [[ -z "${PROJECT_NAME}" ]]; then
+if [[ -z "${PROJECT_NAME}" && $VALIDATE_CATALOG -eq 0 ]]; then
     echo "Error: Project name is required." >&2
     usage
 fi
@@ -232,7 +237,7 @@ ver_max() {
 # Catalog associative arrays.
 declare -A MOD_URL MOD_VERSION MOD_COMMIT MOD_INTEGRATION MOD_TARGET MOD_MIN_CMAKE
 declare -A MOD_SYSTEM MOD_EXCLUDE MOD_SCOPE MOD_LINK_SCOPE MOD_INCLUDE MOD_PATH
-declare -A MOD_CMAKE_OPTS MOD_SOURCES MOD_IMPL_DEFINES MOD_CUSTOM_CMAKE PROFILE_MODULES
+declare -A MOD_CMAKE_OPTS MOD_SOURCES MOD_IMPL_DEFINES MOD_CUSTOM_CMAKE PROFILE_MODULES MOD_SUBDIR MOD_REQUIRES MOD_LINK MOD_SKIP_SUBMODULES
 
 load_catalog() {
     local file="$1" cur_type="" cur_name="" line key val
@@ -257,6 +262,10 @@ load_catalog() {
                     url)             MOD_URL["$cur_name"]="$val" ;;
                     version)         MOD_VERSION["$cur_name"]="$val" ;;
                     commit)          MOD_COMMIT["$cur_name"]="$val" ;;
+                    source-subdir)   MOD_SUBDIR["$cur_name"]="$val" ;;
+                    requires)        MOD_REQUIRES["$cur_name"]="$val" ;;
+                    link-library)    MOD_LINK["$cur_name"]+="${val}"$'\n' ;;
+                    skip-git-submodules) MOD_SKIP_SUBMODULES["$cur_name"]="$val" ;;
                     integration)     MOD_INTEGRATION["$cur_name"]="$val" ;;
                     target)          MOD_TARGET["$cur_name"]="$val" ;;
                     min-cmake)       MOD_MIN_CMAKE["$cur_name"]="$val" ;;
@@ -276,8 +285,52 @@ load_catalog() {
     done < "$file"
 }
 
+if [[ $VALIDATE_CATALOG -eq 1 ]]; then
+    [[ -r "$CATALOG_FILE" ]] || { echo "Error: Cannot read '$CATALOG_FILE'." >&2; exit 1; }
+    load_catalog "$CATALOG_FILE"
+    [[ ${#MOD_URL[@]} -gt 0 ]] || { echo "Error: Empty catalog." >&2; exit 1; }
+    for mod in "${!MOD_URL[@]}"; do
+        url="${MOD_URL[$mod]}"
+        ref="${MOD_VERSION[$mod]:-}"
+        sha="${MOD_COMMIT[$mod]:-}"
+        if [[ -z "$ref" || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Error: Invalid catalog pin for '$mod'." >&2
+            exit 1
+        fi
+        case "$ref" in
+            main|master)
+                checkout="$(mktemp -d)"
+                if (
+                    cd "$checkout" && git init -q &&
+                    git fetch -q --filter=blob:none "$url" "refs/heads/$ref" &&
+                    git merge-base --is-ancestor "$sha" FETCH_HEAD
+                ); then
+                    pinned="$sha"
+                else
+                    pinned=""
+                fi
+                rm -rf -- "$checkout"
+                ;;
+            *)
+                refs="$(git ls-remote --exit-code "$url" "refs/tags/$ref" "refs/tags/$ref^{}")" || exit 1
+                pinned="$(awk -v tag="refs/tags/$ref" '
+                    $2 == tag { object=$1 }
+                    $2 == tag "^{}" { commit=$1 }
+                    END { print (commit != "" ? commit : object) }
+                ' <<< "$refs")"
+                ;;
+        esac
+        if [[ "$pinned" != "$sha" ]]; then
+            echo "Error: '$mod' pin '$sha' does not match upstream '$ref'." >&2
+            exit 1
+        fi
+        printf '%s %s %s\n' "$mod" "$ref" "$sha"
+    done
+    exit 0
+fi
+
 SELECTED_ORDER=()
-declare -A SELECTED_REFS
+declare -A SELECTED_REFS EXCLUDED VISIT
 
 add_module_selection() {
     local mod="$1" ref="$2"
@@ -285,6 +338,7 @@ add_module_selection() {
         echo "Error: Unknown module '$mod' (not found in ${CATALOG_FILE})." >&2
         exit 1
     fi
+    unset 'EXCLUDED[$mod]'
     if [[ -z "${SELECTED_REFS[$mod]+x}" ]]; then
         SELECTED_ORDER+=("$mod")
         SELECTED_REFS["$mod"]="$ref"
@@ -295,6 +349,7 @@ add_module_selection() {
 
 remove_module_selection() {
     local mod="$1" new_order=() m
+    EXCLUDED["$mod"]=1
     unset "SELECTED_REFS[$mod]"
     for m in "${SELECTED_ORDER[@]}"; do
         [[ "$m" == "$mod" ]] || new_order+=("$m")
@@ -327,6 +382,35 @@ if [[ ${#RAW_TOKENS[@]} -gt 0 ]]; then
     done
 fi
 
+visit_module() {
+    local mod="$1" dep
+    case "${VISIT[$mod]:-}" in
+        done) return 0 ;;
+        visiting) echo "Error: Dependency cycle at '$mod'." >&2; return 1 ;;
+    esac
+    VISIT["$mod"]=visiting
+    for dep in ${MOD_REQUIRES[$mod]:-}; do
+        if [[ -n "${EXCLUDED[$dep]:-}" || -z "${MOD_URL[$dep]:-}" ]]; then
+            echo "Error: '$mod' requires unavailable module '$dep'." >&2
+            return 1
+        fi
+        if [[ "${MOD_SCOPE[$mod]:-lib}" == lib && "${MOD_SCOPE[$dep]:-lib}" == test ]]; then
+            echo "Error: Library '$mod' requires test-only module '$dep'." >&2
+            return 1
+        fi
+        SELECTED_REFS["$dep"]="${SELECTED_REFS[$dep]:-}"
+        visit_module "$dep" || return 1
+    done
+    VISIT["$mod"]=done
+    SELECTED_ORDER+=("$mod")
+}
+
+requested_modules=("${SELECTED_ORDER[@]}")
+SELECTED_ORDER=()
+for mod in "${requested_modules[@]}"; do
+    visit_module "$mod" || exit 1
+done
+
 # Compute required minimum CMake version.
 REQUIRED_CMAKE_MIN="3.16"
 if [[ "${DEFAULT_CXX_STD}" == "26" ]]; then
@@ -338,7 +422,7 @@ for mod in "${SELECTED_ORDER[@]}"; do
     if [[ -n "${MOD_MIN_CMAKE[$mod]:-}" ]]; then
         REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "${MOD_MIN_CMAKE[$mod]}")"
     fi
-    if [[ ${FETCH_CONTENT} -eq 1 && "${MOD_INTEGRATION[$mod]:-cmake}" != "cmake" ]]; then
+    if [[ ${FETCH_CONTENT} -eq 1 && ( "${MOD_INTEGRATION[$mod]:-cmake}" != "cmake" || -n "${MOD_SUBDIR[$mod]:-}" ) ]]; then
         REQUIRED_CMAKE_MIN="$(ver_max "${REQUIRED_CMAKE_MIN}" "3.18")"
     fi
 done
@@ -463,7 +547,7 @@ HAS_VENDOR_GTEST=0
 
 emit_add_subdir() {
     local path="$1" exclude="$2" sys="$3" indent="$4"
-    local args="${path}"
+    local args="\"${path}\""
     [[ "$exclude" == "true" ]] && args+=" EXCLUDE_FROM_ALL"
     if [[ "$sys" == "true" ]]; then
         if ver_ge "${CMAKE_MIN}" "3.25"; then
@@ -484,8 +568,6 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
     [[ ${FETCH_CONTENT} -eq 0 ]] && mkdir -p vendor
     FC_DECLARE_BLOCK=""
     FC_TARGETS_BLOCK=""
-    FC_MAKE_LIB=""
-    FC_MAKE_TEST=""
 
     for mod in "${SELECTED_ORDER[@]}"; do
         url="${MOD_URL[$mod]}"
@@ -496,16 +578,16 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
         sys="${MOD_SYSTEM[$mod]:-true}"
         exclude="${MOD_EXCLUDE[$mod]:-true}"
         scope="${MOD_SCOPE[$mod]:-lib}"
-        link_scope="${MOD_LINK_SCOPE[$mod]:-PUBLIC}"
+        subdir="${MOD_SUBDIR[$mod]:-}"
 
         if [[ ${FETCH_CONTENT} -eq 0 ]]; then
-            git submodule add "$url" "$path"
+            git submodule add "$url" "$path" || exit 1
             git -C "$path" rev-parse --verify "${sha}^{commit}" >/dev/null 2>&1 || {
                 echo "Error: Commit '${sha}' not found in module '${mod}' (${url})." >&2
                 exit 1
             }
-            git -C "$path" checkout --detach "$sha"
-            git add "$path"
+            git -C "$path" checkout --detach "$sha" || exit 1
+            git add "$path" || exit 1
             src_root="\${PROJECT_SOURCE_DIR}/${path}"
         else
             src_root="\${${mod}_SOURCE_DIR}"
@@ -537,6 +619,12 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
             FC_DECLARE_BLOCK+="${indent}    GIT_REPOSITORY ${url}"$'\n'
             FC_DECLARE_BLOCK+="${indent}    GIT_TAG ${sha}"$'\n'
             [[ "$integ" != "cmake" ]] && FC_DECLARE_BLOCK+="${indent}    SOURCE_SUBDIR _initcpp_no_cmake"$'\n'
+            if [[ "$integ" == cmake && -n "$subdir" ]]; then
+                FC_DECLARE_BLOCK+="${indent}    SOURCE_SUBDIR \"${subdir}\""$'\n'
+            fi
+            if [[ "${MOD_SKIP_SUBMODULES[$mod]:-}" == true ]]; then
+                FC_DECLARE_BLOCK+="${indent}    GIT_SUBMODULES \"\""$'\n'
+            fi
             if [[ "$sys" == "true" ]]; then
                 if ver_ge "${CMAKE_MIN}" "3.25"; then
                     FC_DECLARE_BLOCK+="${indent}    SYSTEM"$'\n'
@@ -554,11 +642,6 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
             FC_DECLARE_BLOCK+="${indent})"$'\n'
             [[ "$scope" == "test" ]] && FC_DECLARE_BLOCK+="endif()"$'\n'
 
-            if [[ "$scope" == "test" ]]; then
-                FC_MAKE_TEST+=" ${mod}"
-            else
-                FC_MAKE_LIB+=" ${mod}"
-            fi
         else
             VENDOR_CMAKE_BLOCK+=$'\n'"# ${mod}"$'\n'
             [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="if(ENABLE_TESTS)"$'\n'
@@ -577,7 +660,7 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
                         opt_val="${opt_rest#*=}"
                         VENDOR_CMAKE_BLOCK+="${indent}set(${opt_name} ${opt_val} CACHE ${opt_type} \"\")"$'\n'
                     done <<< "${MOD_CMAKE_OPTS[$mod]:-}"
-                    VENDOR_CMAKE_BLOCK+="$(emit_add_subdir "$path" "$exclude" "$sys" "$indent")"$'\n'
+                    VENDOR_CMAKE_BLOCK+="$(emit_add_subdir "${path}${subdir:+/$subdir}" "$exclude" "$sys" "$indent")"$'\n'
                 fi
                 ;;
             header-only)
@@ -632,13 +715,20 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
                 ;;
         esac
 
+        if [[ "$integ" == sources || "$integ" == header-only ]]; then
+            link_scope=PUBLIC
+            [[ "$integ" == header-only ]] && link_scope=INTERFACE
+            while IFS= read -r library; do
+                [[ -z "$library" ]] && continue
+                mod_target_block+="${indent}target_link_libraries(${target} ${link_scope} ${library})"$'\n'
+            done <<< "${MOD_LINK[$mod]:-}"
+        fi
+
         if [[ ${FETCH_CONTENT} -eq 1 ]]; then
-            if [[ -n "$mod_target_block" ]]; then
-                FC_TARGETS_BLOCK+=$'\n'"# ${mod} targets"$'\n'
-                [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="if(ENABLE_TESTS)"$'\n'
-                FC_TARGETS_BLOCK+="${mod_target_block}"
-                [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="endif()"$'\n'
-            fi
+            [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="if(ENABLE_TESTS)"$'\n'
+            FC_TARGETS_BLOCK+="${indent}FetchContent_MakeAvailable(${mod})"$'\n'
+            FC_TARGETS_BLOCK+="${mod_target_block}"
+            [[ "$scope" == "test" ]] && FC_TARGETS_BLOCK+="endif()"$'\n'
         else
             VENDOR_CMAKE_BLOCK+="${mod_target_block}"
             [[ "$scope" == "test" ]] && VENDOR_CMAKE_BLOCK+="endif()"$'\n'
@@ -660,14 +750,6 @@ if [[ ${#SELECTED_ORDER[@]} -gt 0 ]]; then
             VENDOR_CMAKE_BLOCK+="endif()"$'\n'
         fi
         VENDOR_CMAKE_BLOCK+="${FC_DECLARE_BLOCK}"
-        if [[ -n "${FC_MAKE_LIB}" ]]; then
-            VENDOR_CMAKE_BLOCK+=$'\n'"FetchContent_MakeAvailable(${FC_MAKE_LIB# })"$'\n'
-        fi
-        if [[ -n "${FC_MAKE_TEST}" ]]; then
-            VENDOR_CMAKE_BLOCK+=$'\n'"if(ENABLE_TESTS)"$'\n'
-            VENDOR_CMAKE_BLOCK+="    FetchContent_MakeAvailable(${FC_MAKE_TEST# })"$'\n'
-            VENDOR_CMAKE_BLOCK+="endif()"$'\n'
-        fi
         VENDOR_CMAKE_BLOCK+="${FC_TARGETS_BLOCK}"
     fi
 fi

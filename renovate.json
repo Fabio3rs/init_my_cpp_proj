@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "automerge": false,
+  "pinDigests": true,
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^catalog\\.ini$/"
+      ],
+      "matchStrings": [
+        "url[ \\t]*=[ \\t]*https://github\\.com/(?<depName>[^/\\s]+/[^/\\s]+)\\.git[ \\t]*\\r?\\n[ \\t]*version[ \\t]*=[ \\t]*(?<currentValue>v?\\d+\\.\\d+(?:\\.\\d+)?(?:-docking)?)[ \\t]*\\r?\\n[ \\t]*commit[ \\t]*=[ \\t]*(?<currentDigest>[a-f0-9]{40})"
+      ],
+      "datasourceTemplate": "github-tags",
+      "versioningTemplate": "regex:^v?(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?(?:-(?<compatibility>docking))?$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^catalog\\.ini$/"
+      ],
+      "matchStrings": [
+        "url[ \\t]*=[ \\t]*(?<packageName>https://github\\.com/[^\\s]+)[ \\t]*\\r?\\n[ \\t]*version[ \\t]*=[ \\t]*(?<currentValue>master|main)[ \\t]*\\r?\\n[ \\t]*commit[ \\t]*=[ \\t]*(?<currentDigest>[a-f0-9]{40})"
+      ],
+      "datasourceTemplate": "git-refs",
+      "versioningTemplate": "exact"
+    }
+  ]
+}
